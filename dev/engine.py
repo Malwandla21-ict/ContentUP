@@ -87,7 +87,9 @@ DEFAULTS = dict(
     VIDEO_QUALITY=17, ENCODER_SPEED="medium",
     STEADY_CHUNK_FRAMES=30, SAVE_EVERY_SECONDS=10, MAX_RUNTIME_HOURS=11.5,
     USE_HALF_PRECISION=True, STEADY_WEIGHTS_FILE="", SKIP_PREVIEW_IN_SAVE_VERSION=True,
+    SEEDVR2_SIZE="3b", SEEDVR2_FRAMES=21,
 )
+MODELS = ("fast", "steady", "seedvr2")
 X264_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast",
                 "medium", "slow", "slower", "veryslow"]
 
@@ -112,8 +114,19 @@ def settings(source=None):
         if not 1.0 <= S.SCALE <= 4.0:
             problems.append(f"SCALE must be between 1 and 4 (you wrote {S.SCALE}).")
     S.MODEL = str(S.MODEL).strip().lower()
-    if S.MODEL not in ("fast", "steady"):
-        problems.append(f'MODEL must be "fast" or "steady" (you wrote {S.MODEL!r}).')
+    if S.MODEL not in MODELS:
+        problems.append(f'MODEL must be "fast", "steady" or "seedvr2" (you wrote {S.MODEL!r}).')
+    S.SEEDVR2_SIZE = str(S.SEEDVR2_SIZE).strip().lower()
+    if S.SEEDVR2_SIZE not in SEEDVR2_MODELS:
+        problems.append(f'SEEDVR2_SIZE must be "3b" or "7b" (you wrote {S.SEEDVR2_SIZE!r}).')
+    try:
+        S.SEEDVR2_FRAMES = int(S.SEEDVR2_FRAMES)
+    except Exception:
+        problems.append(f"SEEDVR2_FRAMES must be a whole number like 21 (you wrote {S.SEEDVR2_FRAMES!r}).")
+    else:
+        if not 5 <= S.SEEDVR2_FRAMES <= 81 or S.SEEDVR2_FRAMES % 4 != 1:
+            problems.append("SEEDVR2_FRAMES must be one of 5, 9, 13, 17, 21, 25, 29, 33 ... (4 x a number + 1, "
+                            f"between 5 and 81). You wrote {S.SEEDVR2_FRAMES}.")
     for name, lo, hi in [("DENOISE_STRENGTH", 0, 1), ("ORIGINAL_BLEND", 0, 0.9),
                          ("FILM_GRAIN", 0, 0.2), ("FACE_STRENGTH", 0, 1),
                          ("VIDEO_QUALITY", 0, 40), ("MAX_RUNTIME_HOURS", 0.1, 100),
@@ -154,6 +167,8 @@ def settings_key(S):
                  face=S.FACE_RESTORE, crf=S.VIDEO_QUALITY, preset=S.ENCODER_SPEED, v=1)
     if S.MODEL == "fast":
         parts["denoise"] = S.DENOISE_STRENGTH
+    if S.MODEL == "seedvr2":
+        parts["seedvr2"] = [S.SEEDVR2_SIZE, S.SEEDVR2_FRAMES]
     if S.FACE_RESTORE:
         parts["face_strength"] = S.FACE_STRENGTH
     return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:8]
@@ -163,6 +178,8 @@ def settings_label(S):
     def fmt(x):
         return f"{x:g}"
     label = f"{fmt(S.SCALE)}x_{S.MODEL}"
+    if S.MODEL == "seedvr2":
+        label += f"-{S.SEEDVR2_SIZE}"
     if S.MODEL == "fast":
         label += f"_dn{fmt(S.DENOISE_STRENGTH)}"
     if S.ORIGINAL_BLEND:
@@ -494,6 +511,17 @@ WEIGHT_SOURCES = {
     "gfpgan": ("GFPGANv1.4.pth",
                ["https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth"]),
 }
+
+
+# SeedVR2 (ByteDance, Apache-2.0) runs through the community "SeedVR2 Video Upscaler" code (Apache-2.0).
+# Pinned to one version so a future change there can't silently break this notebook.
+SEEDVR2_REPO = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git"
+SEEDVR2_COMMIT = "f7362118d67db1045f4374428a0f5c814c7d0b7a"
+SEEDVR2_DIR = "/tmp/seedvr2_code"
+SEEDVR2_MODELS = {"3b": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+                  "7b": "seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors"}
+SEEDVR2_PIP = ["omegaconf>=2.3.0", "diffusers>=0.33.1", "peft>=0.17.0", "rotary_embedding_torch>=0.5.3",
+               "gguf", "einops"]
 
 
 def get_weights(key, manual_path=""):
@@ -1033,6 +1061,209 @@ class SteadyEngine:
         return self.run(before, core, after)
 
 
+class SeedVR2Engine:
+    """SeedVR2 (ByteDance, one-step diffusion): restores and upscales a group of frames together.
+
+    Uses the community "SeedVR2 Video Upscaler" code (Apache-2.0), which can save GPU memory
+    so it fits on a 16 GB T4. Neighbouring groups overlap by a few frames and are cross-faded,
+    so there is no visible jump where one group ends and the next begins.
+    """
+    NEEDS_GPU = True   # the local test switches this off to check the plumbing with a stand-in model
+
+    def __init__(self, S, device, out_w, out_h):
+        if device.type != "cuda" and self.NEEDS_GPU:
+            raise UpscalerError('SeedVR2 needs the GPU. Turn it on (Session options → Accelerator → GPU T4 x2), '
+                                'or use MODEL = "fast".')
+        self.device = device
+        self.finish = Finisher(out_w, out_h, S, device)
+        self.size = S.SEEDVR2_SIZE
+        self.cli = prepare_seedvr2(S)
+        self.frames = int(S.SEEDVR2_FRAMES)
+        self.level = 0          # memory saving level, raised automatically when the GPU runs out of memory
+        self.cache = {}         # keeps the loaded model between groups of frames
+        self.tail = None        # the overlap frames of the previous group, for the cross-fade
+        self.args = None
+        self._set_window()
+        self._new_args()
+
+    def _set_window(self):
+        self.context = 4 if self.frames >= 17 else 2       # overlap frames on each side
+        self.step = self.frames - 2 * self.context        # new frames per group
+
+    def _new_args(self):
+        argv = ["seedvr2", "unused.mp4", "--dit_model", SEEDVR2_MODELS[self.size],
+                "--model_dir", seedvr2_model_dir(), "--seed", "42", "--color_correction", "lab",
+                "--cache_dit", "--cache_vae", "--dit_offload_device", "cpu", "--vae_offload_device", "cpu"]
+        if self.level >= 1:
+            argv += ["--vae_encode_tiled", "--vae_decode_tiled"]
+        if self.level == 2:
+            argv += ["--blocks_to_swap", "16"]
+        if self.level >= 3:
+            argv += ["--blocks_to_swap", "99", "--swap_io_components"]   # 99 = all of them
+        saved = sys.argv
+        sys.argv = argv
+        try:
+            self.args = self.cli.parse_arguments()
+        finally:
+            sys.argv = saved
+
+    def _reset_models(self):
+        self.cache.clear()
+        try:
+            import src.core.model_cache as mc     # SeedVR2's own model cache
+            mc._global_cache = mc.GlobalModelCache()
+        except Exception:
+            pass
+        free_memory()
+
+    def _less_memory(self):
+        free_memory()
+        if self.level == 0:
+            self.level, msg = 1, "VAE tiles on"
+        elif self.frames > 13:
+            self.frames, msg = 13, "13 frames per group"
+        elif self.level < 3:
+            self.level += 1
+            msg = "part of the model moved to normal RAM" if self.level == 2 else "whole model swapped through normal RAM"
+        elif self.frames > 5:
+            self.frames -= 4
+            msg = f"{self.frames} frames per group"
+        else:
+            raise UpscalerError("Ran out of GPU memory even with every memory saver on.\n"
+                                "The output size matters most: try a smaller SCALE, a lower-resolution video,\n"
+                                'SEEDVR2_SIZE = "3b", or MODEL = "steady".')
+        self._set_window()
+        self._new_args()
+        self._reset_models()
+        print(f"\n(GPU memory is tight - SeedVR2 now uses: {msg}. This is automatic, it just runs slower.)")
+
+    def _window(self, before, core, after):
+        import contextlib, io
+        frames = before + core + after
+        x = torch.from_numpy(np.stack(frames)).to(torch.float16).div_(255.0)      # T,H,W,C in [0,1]
+        self.args.resolution = min(self.finish.out_w, self.finish.out_h)          # shortest side of the result
+        self.args.max_resolution = 0
+        self.args.batch_size = self.frames
+        log = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(log):     # SeedVR2 prints a lot; keep the progress bar readable
+                y = self.cli._process_frames_core(x, self.args, "0", self.cli.debug, self.cache)
+        except Exception as e:
+            if not is_memory_error(e):
+                print(log.getvalue()[-3000:])
+            raise
+        if y.shape[0] != len(frames):
+            raise UpscalerError(f"SeedVR2 returned {y.shape[0]} frames instead of {len(frames)}. "
+                                'Please report this. You can use MODEL = "steady" or "fast" meanwhile.')
+        y = y.permute(0, 3, 1, 2).float()                                         # T,3,H,W
+        nb, nc = len(before), len(core)
+        sr = [y[nb + i:nb + i + 1] for i in range(nc)]
+        if self.tail is not None:                     # cross-fade with the end of the previous group
+            tail_frames, tail_sr = self.tail
+            n = len(tail_frames)
+            if n <= nc and all(np.array_equal(tail_frames[i], core[i]) for i in range(n)):
+                for i in range(n):
+                    w = (i + 1) / (n + 1)
+                    if tail_sr[i].shape == sr[i].shape:
+                        sr[i] = tail_sr[i] * (1 - w) + sr[i] * w
+        self.tail = (list(after), [y[nb + nc + i:nb + nc + i + 1].clone() for i in range(len(after))]) \
+            if after else None
+        lr = frames_to_tensor(core, self.device)
+        return [self.finish(sr[i], lr[i:i + 1]) for i in range(nc)]
+
+    def run(self, before, core, after):
+        ctx = self.context
+        before, after = (list(before[-ctx:]) if ctx else []), list(after[:ctx])
+        if len(core) > self.step:
+            out = []
+            for s in range(0, len(core), self.step):
+                b = (list(before) + list(core[:s]))[-ctx:]
+                a = (list(core[s + self.step:]) + after)[:ctx]
+                out += self.run(b, core[s:s + self.step], a)
+            return out
+        try:
+            return self._window(before, list(core), after)
+        except NonFiniteOutput:
+            raise UpscalerError('SeedVR2 produced broken pixels. Please report this video. Use MODEL = "steady" meanwhile.')
+        except Exception as e:
+            if not is_memory_error(e):
+                raise
+            self._less_memory()
+        return self.run(before, core, after)
+
+
+def seedvr2_model_dir():
+    return os.path.join(MODEL_DIR, "seedvr2")
+
+
+_SEEDVR2 = {}
+
+
+def prepare_seedvr2(S):
+    """Downloads the SeedVR2 code + model files (once per session) and loads the code."""
+    if "cli" not in _SEEDVR2:
+        if not os.path.isfile(os.path.join(SEEDVR2_DIR, "inference_cli.py")):
+            print("Downloading the SeedVR2 code (a few seconds, once per session) ...")
+            tmp = SEEDVR2_DIR + ".part"
+            shutil.rmtree(tmp, ignore_errors=True)
+            steps = [["git", "init", "-q", tmp],
+                     ["git", "-C", tmp, "fetch", "-q", "--depth", "1", SEEDVR2_REPO, SEEDVR2_COMMIT],
+                     ["git", "-C", tmp, "checkout", "-q", "FETCH_HEAD"]]
+            for cmd in steps:
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise UpscalerError("Could not download the SeedVR2 code. Is Internet turned on?\n"
+                                        + r.stderr[-500:])
+            shutil.rmtree(SEEDVR2_DIR, ignore_errors=True)
+            os.replace(tmp, SEEDVR2_DIR)
+        print("Installing SeedVR2's helper packages (1-2 minutes, once per session) ...")
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q"] + SEEDVR2_PIP, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise UpscalerError("Could not install SeedVR2's helper packages. Is Internet turned on?\n"
+                                + r.stderr[-600:])
+        if SEEDVR2_DIR not in sys.path:
+            sys.path.insert(0, SEEDVR2_DIR)
+        saved = sys.argv
+        sys.argv = ["seedvr2"]
+        try:
+            import importlib
+            importlib.invalidate_caches()
+            cli = importlib.import_module("inference_cli")
+        except Exception as e:
+            raise UpscalerError(f"SeedVR2 could not start: {type(e).__name__}: {e}\n"
+                                'Please report this. You can use MODEL = "steady" or "fast" meanwhile.')
+        finally:
+            sys.argv = saved
+        _SEEDVR2["cli"] = cli
+    cli = _SEEDVR2["cli"]
+
+    if S.SEEDVR2_SIZE == "7b":
+        try:
+            from src.optimization.compatibility import BFLOAT16_SUPPORTED
+        except Exception:
+            BFLOAT16_SUPPORTED = True
+        if not BFLOAT16_SUPPORTED:
+            raise UpscalerError('The 7B SeedVR2 model does not work on this GPU (it lacks "bfloat16" maths -\n'
+                                'Kaggle\'s T4 is like that). Use SEEDVR2_SIZE = "3b".')
+
+    model = SEEDVR2_MODELS[S.SEEDVR2_SIZE]
+    key = "model_" + model
+    if key not in _SEEDVR2:
+        print(f"Getting the SeedVR2 model files ({model}, a few GB - the first time takes a few minutes) ...")
+        os.makedirs(seedvr2_model_dir(), exist_ok=True)
+        ok = False
+        try:
+            ok = cli.download_weight(dit_model=model, vae_model=cli.DEFAULT_VAE,
+                                     model_dir=seedvr2_model_dir(), debug=cli.debug)
+        except Exception as e:
+            print(f"   ({type(e).__name__}: {e})")
+        if not ok:
+            raise UpscalerError("Could not download the SeedVR2 model files from Hugging Face.\n"
+                                "Is Internet turned on? Is there enough disk space in /tmp?")
+        _SEEDVR2[key] = True
+    return cli
+
+
 class FaceRestorer:
     """Optional GFPGAN face fixing. Off by default because it can make faces look fake."""
 
@@ -1134,16 +1365,23 @@ _ENGINE_CACHE = {}
 
 def build_engine(S, device, info):
     out_w, out_h = output_size(info, S.SCALE)
-    key = (S.MODEL, S.DENOISE_STRENGTH, S.USE_HALF_PRECISION, S.STEADY_CHUNK_FRAMES, S.STEADY_WEIGHTS_FILE, str(device))
+    key = (S.MODEL, S.DENOISE_STRENGTH, S.USE_HALF_PRECISION, S.STEADY_CHUNK_FRAMES, S.STEADY_WEIGHTS_FILE,
+           S.SEEDVR2_SIZE, S.SEEDVR2_FRAMES, str(device))
     engine = _ENGINE_CACHE.get(key)
     if engine is None:
+        for old in _ENGINE_CACHE.values():
+            if isinstance(old, SeedVR2Engine):
+                old._reset_models()
         _ENGINE_CACHE.clear()
         free_memory()
-        engine = (FastEngine if S.MODEL == "fast" else SteadyEngine)(S, device, out_w, out_h)
+        cls = {"fast": FastEngine, "steady": SteadyEngine, "seedvr2": SeedVR2Engine}[S.MODEL]
+        engine = cls(S, device, out_w, out_h)
         _ENGINE_CACHE[key] = engine
     engine.finish = Finisher(out_w, out_h, S, device)   # new video size / blend / grain
     if S.MODEL == "steady":
         engine.calibrate(info)
+    if S.MODEL == "seedvr2":
+        engine.tail = None                              # new video: nothing to cross-fade with yet
     return engine
 
 
@@ -1264,12 +1502,17 @@ def check_setup(source=None):
     print(f"   ✅ ffmpeg version {ff['major']} ready")
 
     print("3) Internet + model files")
-    needed = ["general", "general_wdn"] if S.MODEL == "fast" else ["realbasicvsr"]
+    needed = {"fast": ["general", "general_wdn"], "steady": ["realbasicvsr"], "seedvr2": []}[S.MODEL]
     if S.FACE_RESTORE:
         needed.append("gfpgan")
     for key in needed:
         path = get_weights(key, S.STEADY_WEIGHTS_FILE if key == "realbasicvsr" else "")
         print(f"   ✅ {os.path.basename(path)} ready")
+    if S.MODEL == "seedvr2":
+        if not torch.cuda.is_available():
+            raise UpscalerError('SeedVR2 needs the GPU. Turn it on, or use MODEL = "fast".')
+        prepare_seedvr2(S)
+        print(f"   ✅ SeedVR2 code + {SEEDVR2_MODELS[S.SEEDVR2_SIZE]} ready")
 
     print("4) Disk space")
     free = free_space(S.OUTPUT_FOLDER)
@@ -1289,6 +1532,9 @@ def check_setup(source=None):
             print("      ❌ That is bigger than H.264 allows (8K). Lower SCALE for this video.")
         elif ow > 3840 or oh > 3840:
             print("      ⚠️  Output is bigger than 4K - slow, huge files. Consider a smaller SCALE.")
+        if S.MODEL == "seedvr2" and min(ow, oh) > 1440:
+            print("      ⚠️  SeedVR2 is very slow (and memory-hungry) above 1440p on a T4. "
+                  "Try a smaller SCALE first in the PREVIEW.")
         if info["hdr"]:
             print("      ⚠️  This is an HDR video (e.g. iPhone). It will be converted to normal (SDR) colours.")
         if info["vfr"]:

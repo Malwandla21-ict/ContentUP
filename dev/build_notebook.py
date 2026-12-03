@@ -50,6 +50,10 @@ SCALE = 2          # 2 = twice as wide and twice as tall (720p -> 1440p, 1080p -
 MODEL = "fast"     # "fast"   = Real-ESRGAN: one picture at a time. Quick. Good for most videos.
                    # "steady" = RealBasicVSR: also looks at the frames before/after -> less flicker.
                    #            About 3-5x slower and can look a bit "painted" on clean videos.
+                   # "seedvr2" = SeedVR2 (ByteDance): a big diffusion model that RESTORES as well as upscales.
+                   #            Best on old, blurry or heavily compressed videos. MUCH slower (check the
+                   #            PREVIEW's time estimate) and can over-sharpen videos that are already clean.
+SEEDVR2_SIZE = "3b"      # ("seedvr2" only) "3b" works on Kaggle's T4. "7b" needs a newer GPU than the T4.
 DENOISE_STRENGTH = 0.5   # ("fast" only) 0 = keep ALL grain and noise (most natural, but noisy videos stay noisy)
                          #               1 = remove noise strongly (clean, but skin can look waxy/plastic)
 
@@ -79,6 +83,8 @@ MAX_RUNTIME_HOURS = 11.5      # stop safely before Kaggle's 12-hour limit
 STEADY_CHUNK_FRAMES = 30      # ("steady") frames on the GPU at once. Lowered automatically if memory runs out.
 USE_HALF_PRECISION = True     # faster on a T4. Switches itself off if it ever causes problems.
 STEADY_WEIGHTS_FILE = ""      # only if the steady model fails to download: path to a RealBasicVSR .pth you uploaded
+SEEDVR2_FRAMES = 21           # ("seedvr2") frames it looks at together: 5, 9, 13, 17, 21, 25 ... More = steadier
+                              # but needs more GPU memory. Lowered automatically if memory runs out.
 SKIP_PREVIEW_IN_SAVE_VERSION = True   # don't waste time on the preview during a "Save Version" background run
 
 print("✅ Settings saved. Next: run the ENGINE cell.")
@@ -90,7 +96,8 @@ Tip: click the little arrow next to the cell to fold it away.
 """
 
 CHECK_MD = """## Step 3 — CHECK
-Checks that the GPU and Internet are on, downloads the AI model files (small, a few seconds),
+Checks that the GPU and Internet are on, downloads the AI model files (small, a few seconds;
+SeedVR2's are a few GB and take a few minutes the first time in each session),
 and lists your videos with their new size and an estimate of the file size.
 If something is wrong it tells you **exactly** how to fix it.
 """

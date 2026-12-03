@@ -51,7 +51,8 @@ def main():
     rot = os.path.join(VID, "rotated.mp4")
     ff("-display_rotation", "90", "-i", clip, "-c", "copy", rot)
     hdr = os.path.join(VID, "hdr.mp4")
-    ff("-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=1", "-c:v", "libx265", "-x265-params", "log-level=error",
+    ff("-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=1", "-c:v", "libx265", "-x265-params",
+       "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
        "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67",
        "-colorspace", "bt2020nc", hdr)
 
@@ -163,6 +164,57 @@ def main():
     v = [s for s in probe(final) if s["codec_type"] == "video"][0]
     assert int(v["nb_read_frames"]) == len(allf) and (v["width"], v["height"]) == (240, 144), v
     print("OK steady plumbing (tile mean diff %.2f)" % td)
+
+    # 6b) SeedVR2 plumbing with a stand-in model (plain bicubic) - checks frame alignment,
+    #     overlaps/cross-fade, frame counts and the out-of-memory fallback. The real model needs a GPU.
+    import argparse
+    import torch.nn.functional as TF
+
+    class FakeSeedVR2:
+        debug = None
+        calls = []
+
+        @staticmethod
+        def parse_arguments():
+            a = argparse.Namespace(resolution=0, max_resolution=0, batch_size=5)
+            a.argv = list(sys.argv)
+            return a
+
+        @classmethod
+        def _process_frames_core(cls, x, args, device_id, debug, cache):
+            cls.calls.append((x.shape[0], args.batch_size, "--vae_decode_tiled" in args.argv))
+            if len(cls.calls) == 2:
+                raise RuntimeError("CUDA out of memory (pretend)")
+            t, h, w, _ = x.shape
+            s = args.resolution / min(h, w)
+            y = TF.interpolate(x.float().permute(0, 3, 1, 2), size=(round(h * s), round(w * s)), mode="bicubic",
+                               align_corners=False)
+            return y.clamp(0, 1).permute(0, 2, 3, 1)
+
+    real_prepare = E.prepare_seedvr2
+    E.prepare_seedvr2 = lambda S: FakeSeedVR2
+    E.SeedVR2Engine.NEEDS_GPU = False
+    try:
+        S3 = E.settings(base_settings(MODEL="seedvr2", SAVE_EVERY_SECONDS=1, ORIGINAL_BLEND=0))
+        assert E.settings_label(S3) == "2x_seedvr2-3b", E.settings_label(S3)
+        E.process_video(clip, S3, dev, deadline=time.time() + 3600)
+        final = os.path.join(OUT, f"clip_upscaled_{E.settings_label(S3)}.mp4")
+        v = [s for s in probe(final) if s["codec_type"] == "video"][0]
+        assert int(v["nb_read_frames"]) == len(allf) and (v["width"], v["height"]) == (320, 192), v
+        got = decode_all(final)
+        ref = TF.interpolate(torch.from_numpy(allf).permute(0, 3, 1, 2).float() / 255, size=(192, 320),
+                             mode="bicubic", align_corners=False).clamp(0, 1)
+        ref = (ref * 255).round().permute(0, 2, 3, 1).numpy()
+        per_frame = np.abs(got.astype(float) - ref).mean(axis=(1, 2, 3))
+        assert per_frame.max() < 6, per_frame.round(1)     # a shifted/misplaced frame would be far off
+        assert any(c[2] for c in FakeSeedVR2.calls), "memory saver should have switched on after the fake OOM"
+        assert all(c[0] <= c[1] for c in FakeSeedVR2.calls), FakeSeedVR2.calls
+        print(f"OK seedvr2 plumbing ({len(FakeSeedVR2.calls)} groups, worst frame diff {per_frame.max():.2f})")
+        E.run_upscale(base_settings(MODEL="seedvr2", SEEDVR2_FRAMES=20), allow_cpu=True)   # friendly error
+    finally:
+        E.prepare_seedvr2 = real_prepare
+        E.SeedVR2Engine.NEEDS_GPU = True
+        E._ENGINE_CACHE.clear()
 
     # 7) HDR + rotated videos go through the whole pipeline
     E.run_upscale(base_settings(ONLY_THESE_FILES=["hdr.mp4", "rotated.mp4"], ENCODER_SPEED="ultrafast"), allow_cpu=True)
